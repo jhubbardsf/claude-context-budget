@@ -16,8 +16,11 @@ Usage:
   self-command.py rc-sweep [--dry-run]        re-run /remote-control in every live session whose
                                               Remote Control dropped because the signed-in account
                                               changed (cc-account switch, /login)
-  self-command.py rc-watch [--interval 15]    rc-sweep forever; what the LaunchAgent runs
+  self-command.py rc-watch [--interval 15]    rc-sweep forever; what the installed service runs
   self-command.py install-watch | uninstall-watch | status
+                                              (a LaunchAgent on macOS, a systemd user unit on Linux)
+  self-command.py health                      one line; exit 0 when the watcher is alive and can
+                                              recognize this machine's live sessions, 1 when not
   --dry-run                                   resolve and report, type nothing
   --wait                                      with --pid: stay in the foreground and print the result
 
@@ -51,6 +54,8 @@ HOME = os.path.expanduser("~")
 STATE_DIR = os.path.join(HOME, ".claude", "postcompact", ".state")
 LABEL = "dev.joshuahubbard.cc-self-command-rc"
 PLIST = os.path.join(HOME, "Library", "LaunchAgents", LABEL + ".plist")
+UNIT = "cc-self-command-rc.service"
+UNIT_PATH = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "systemd", "user", UNIT)
 
 
 def _load_transport():
@@ -73,6 +78,7 @@ VERIFY_WAIT = 45             # how long a typed command gets to show up in the t
 RC_MAX_TYPED = 2             # /remote-control keystrokes per disconnect before giving up
 RC_MAX_FAILS = 6             # transport failures (unreachable pane, no pane, ...) per disconnect
 RC_LOOKBACK = 24 * 3600      # ignore disconnects older than this
+HEARTBEAT_STALE = 180        # health: a watcher that hasn't finished a pass in this long is down
 RC_ACCOUNT_CHANGED = "Remote Control disconnected — signed-in claude.ai account or organization changed"
 COLORS = ("red", "blue", "green", "yellow", "purple", "orange", "pink", "cyan", "default")
 DENY = {"clear", "exit", "quit", "logout", "login", "permissions", "config", "resume", "init",
@@ -1110,6 +1116,27 @@ def _code_mtimes():
     return out
 
 
+def heartbeat_path():
+    return os.path.join(STATE_DIR, "rc-watch.heartbeat.json")
+
+
+def health(now=None):
+    """(ok, one line). A live process isn't enough: until 2026-12-21 the watcher ran on Linux and
+    refused every session there, so this also asks whether it can recognize the live ones."""
+    now = now or time.time()
+    beat = read_json(heartbeat_path(), None)
+    if not isinstance(beat, dict) or not isinstance(beat.get("ts"), (int, float)):
+        return False, "the Remote Control watcher has never run here"
+    age = now - beat["ts"]
+    if age > HEARTBEAT_STALE:
+        return False, "the Remote Control watcher hasn't finished a pass in {}s".format(int(age))
+    regs = [r for r in live_registries() if r.get("procStart")]
+    # One mismatch is a reused pid after a crash. Every session failing means the check is broken.
+    if regs and not any(proc_matches(r) for r in regs):
+        return False, "the Remote Control watcher is running but can't recognize any of the {} live session(s)".format(len(regs))
+    return True, "the Remote Control watcher is running (last pass {}s ago, {} live session(s))".format(max(0, int(age)), len(regs))
+
+
 def rc_watch(interval):
     log("rc-watch started (every {}s, pid {})".format(interval, os.getpid()))
     started_code = _code_mtimes()
@@ -1124,6 +1151,7 @@ def rc_watch(interval):
                                       "--interval", str(interval)])
         try:
             rc_sweep(quiet=True)
+            cn.write_json(heartbeat_path(), {"ts": time.time(), "pid": os.getpid()})
             while True:  # reap the short-lived intermediate children daemonize() leaves
                 try:
                     pid_, _ = os.waitpid(-1, os.WNOHANG)
@@ -1171,15 +1199,60 @@ def launchctl(*args):
     return subprocess.run(["launchctl"] + list(args), capture_output=True, text=True, timeout=15)
 
 
+def unit_text(script):
+    # systemd expands % and splits on whitespace, so the paths are quoted and % is doubled.
+    q = lambda v: '"{}"'.format(v.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%"))  # noqa: E731
+    env = "Environment=" + q("PATH=" + os.path.join(HOME, ".local", "bin") + ":/usr/local/bin:/usr/bin:/bin")
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        env += "\nEnvironment=" + q("CLAUDE_CONFIG_DIR=" + os.environ["CLAUDE_CONFIG_DIR"])
+    return """[Unit]
+Description=Reconnect Claude Code Remote Control after an account switch (self-command.py rc-watch)
+
+[Service]
+ExecStart=/usr/bin/python3 {script} rc-watch
+{env}
+Restart=on-failure
+RestartSec=60
+# A stop must not kill a waiter that's halfway through typing into a session; waiters end by themselves.
+KillMode=process
+
+[Install]
+WantedBy=default.target
+""".format(script=q(script).replace("$", "$$"), env=env)
+
+
+def systemctl(*args):
+    try:
+        return subprocess.run(["systemctl", "--user"] + list(args), capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return subprocess.CompletedProcess(args, 127, "", str(e))
+
+
+def install_watch_linux(script):
+    os.makedirs(os.path.dirname(UNIT_PATH), exist_ok=True)
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(UNIT_PATH, "w") as f:
+        f.write(unit_text(script))
+    for args in (("daemon-reload",), ("enable", UNIT), ("restart", UNIT)):
+        res = systemctl(*args)
+        if res.returncode != 0:
+            say("systemctl --user {} failed: {}".format(" ".join(args), res.stderr.strip()))
+            return 3
+    print("installed {} -> {}\nlog: {}".format(UNIT, script, os.path.join(STATE_DIR, "self-command.log")))
+    return 0
+
+
 def install_watch():
-    if sys.platform != "darwin":
-        say("install-watch sets up a LaunchAgent (macOS). Elsewhere, run `rc-watch` under your own supervisor.")
+    if sys.platform != "darwin" and not sys.platform.startswith("linux"):
+        say("install-watch supports macOS and Linux. Elsewhere, run `rc-watch` under your own supervisor.")
         return 3
     script = os.path.realpath(__file__)
     if "/plugins/cache/" in script:
-        say("refusing to point the LaunchAgent at a plugin cache copy ({}); it's replaced on every plugin "
+        say("refusing to point the service at a plugin cache copy ({}); it's replaced on every plugin "
             "update. Run install-watch from ~/.claude/hooks (install.sh) or a stable checkout.".format(script))
         return 3
+    if sys.platform != "darwin":
+        return install_watch_linux(script)
     os.makedirs(os.path.dirname(PLIST), exist_ok=True)
     os.makedirs(STATE_DIR, exist_ok=True)
     domain = "gui/{}".format(os.getuid())
@@ -1203,11 +1276,19 @@ def install_watch():
 def uninstall_watch():
     if sys.platform == "darwin":
         launchctl("bootout", "gui/{}/{}".format(os.getuid(), LABEL))
+    else:
+        systemctl("disable", "--now", UNIT)
     try:
-        os.remove(PLIST)
+        os.remove(PLIST if sys.platform == "darwin" else UNIT_PATH)
     except OSError:
         pass
-    print("removed " + LABEL)
+    if sys.platform != "darwin":
+        systemctl("daemon-reload")
+    try:
+        os.remove(heartbeat_path())
+    except OSError:
+        pass
+    print("removed " + (LABEL if sys.platform == "darwin" else UNIT))
     return 0
 
 
@@ -1217,12 +1298,15 @@ def status():
         loaded = launchctl("print", "gui/{}/{}".format(os.getuid(), LABEL)).returncode == 0
         m = re.search(r"<string>(/[^<]*self-command\.py)</string>", open(PLIST).read()) if os.path.exists(PLIST) else None
         script = m.group(1) if m else None
+    else:
+        loaded = systemctl("is-active", "--quiet", UNIT).returncode == 0
     print("watcher: {}{}".format("loaded" if loaded else "not loaded",
                                  "" if not script else " -> {}{}".format(script, "" if os.path.exists(script) else " (MISSING)")))
     if not cn:
         print("compact-now.py couldn't be loaded next to this script: {}".format(_CN_ERROR))
         return 3
     print("config dir: {}".format(cn.config_dir()))
+    print("health: " + health()[1])
     for reg, _, key in rc_candidates():
         ok, why = rc_should_try(reg["sessionId"], key)
         print("needs /remote-control: {} ({}){}".format(reg.get("name") or reg["sessionId"][:8], reg["pid"],
@@ -1250,6 +1334,10 @@ def main(argv):
     if not cn:
         say("compact-now.py must sit next to this script ({}): {}".format(HERE, _CN_ERROR))
         return 0 if argv[0] == "rc-watch" else 3  # exit 0 stops the LaunchAgent's KeepAlive
+    if argv[0] == "health":
+        ok, line = health()
+        print(line)
+        return 0 if ok else 1
     if argv[0] == "rc-sweep":
         rc_sweep(dry=dry)
         return 0

@@ -41,7 +41,8 @@ python3 <path>/self-command.py rename "TB3 - Task58 - submitted"   # a session r
 python3 <path>/self-command.py color green
 python3 <path>/self-command.py --pid 12345 --wait rc              # drive another live session now
 python3 <path>/self-command.py rc-sweep --dry-run                 # which sessions lost Remote Control
-python3 <path>/self-command.py install-watch                      # macOS LaunchAgent running rc-watch
+python3 <path>/self-command.py install-watch                      # service running rc-watch (LaunchAgent on macOS, systemd user unit on Linux)
+python3 <path>/self-command.py health                             # exit 1 when that service is down or can't recognize live sessions
 python3 <path>/self-command.py status
 ```
 
@@ -56,7 +57,7 @@ Guardrails, beyond compact-now's:
 - Each command must be confirmed by a record written after the keystrokes (a new `custom-title`, `agent-color` or `bridge_status`), so a command that was swallowed is never logged as done. A command that's already in effect is skipped.
 - The watcher types `/remote-control` at most twice per disconnect, with a 5-minute gap. It gives up after six transport failures (no pane, pane unreachable). Waiting on a busy session or a draft never counts as a failure, it just backs off and tries again. It also respects the 4-per-hour cap.
 - It checks the registry's `procStart` against the live process, so a crashed session whose pid got reused is never typed into.
-- A running watcher restarts itself when its scripts change. It exits cleanly if they're removed, and `install.sh --uninstall` takes the LaunchAgent down with them.
+- A running watcher restarts itself when its scripts change. It exits cleanly if they're removed, and `install.sh --uninstall` takes its service down with them.
 - Dim ghost text in the box (a brand-new session's `❯ Try "..."` placeholder, or a prompt suggestion) counts as empty. tmux and background panes are read with styling (`capture-pane -e`). iTerm gives plain text, so only the `Try "..."` shape is recognized there. A real draft still blocks typing.
 
 ## Install

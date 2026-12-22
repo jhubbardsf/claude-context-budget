@@ -567,6 +567,59 @@ class ProcStart(unittest.TestCase):
         self.assertTrue(m.live_proc_start(os.getpid()))
 
 
+class Health(unittest.TestCase):
+    def run_health(self, beat, regs=(), match=True):
+        with unittest.mock.patch.object(m, "read_json", return_value=beat), \
+                unittest.mock.patch.object(m, "live_registries", return_value=iter(regs)), \
+                unittest.mock.patch.object(m, "proc_matches", side_effect=lambda r: match if match in (True, False) else r["pid"] in match):
+            return m.health(now=1000)
+
+    def test_never_ran(self):
+        self.assertFalse(self.run_health(None)[0])
+
+    def test_stale(self):
+        self.assertTrue(self.run_health({"ts": 1000 - m.HEARTBEAT_STALE})[0])
+        self.assertFalse(self.run_health({"ts": 999 - m.HEARTBEAT_STALE})[0])
+
+    def test_running_but_blind(self):
+        regs = [{"pid": 1, "procStart": "a"}, {"pid": 2, "procStart": "b"}]
+        ok, line = self.run_health({"ts": 999}, regs, match=False)
+        self.assertFalse(ok)
+        self.assertIn("can't recognize", line)
+        self.assertTrue(self.run_health({"ts": 999}, regs, match=(2,))[0])  # one reused pid is normal
+
+    def test_no_sessions_is_healthy(self):
+        self.assertTrue(self.run_health({"ts": 999})[0])
+
+
+class LinuxService(unittest.TestCase):
+    def test_install_writes_enables_and_restarts(self):
+        with tempfile.TemporaryDirectory() as d:
+            unit = os.path.join(d, "systemd", "user", m.UNIT)
+            calls = []
+            ok = subprocess.CompletedProcess([], 0, "", "")
+            with unittest.mock.patch.object(m.sys, "platform", "linux"), unittest.mock.patch.object(m, "UNIT_PATH", unit), \
+                    unittest.mock.patch.object(m, "systemctl", side_effect=lambda *a: calls.append(a) or ok), \
+                    unittest.mock.patch("builtins.print"):
+                self.assertEqual(m.install_watch(), 0)
+                text = open(unit).read()
+                self.assertEqual(m.uninstall_watch(), 0)
+            self.assertIn("rc-watch\n", text)
+            self.assertIn("KillMode=process", text)
+            self.assertEqual(calls[:3], [("daemon-reload",), ("enable", m.UNIT), ("restart", m.UNIT)])
+            self.assertFalse(os.path.exists(unit))
+
+    def test_failure_is_reported(self):
+        with tempfile.TemporaryDirectory() as d:
+            bad = subprocess.CompletedProcess([], 1, "", "Failed to connect to bus")
+            with unittest.mock.patch.object(m, "UNIT_PATH", os.path.join(d, m.UNIT)), \
+                    unittest.mock.patch.object(m, "systemctl", return_value=bad), unittest.mock.patch.object(m, "say"):
+                self.assertEqual(m.install_watch_linux("/x/self-command.py"), 3)
+
+    def test_unit_escapes_the_path(self):
+        self.assertIn('"/a b/50%%/self-command.py" rc-watch', m.unit_text("/a b/50%/self-command.py"))
+
+
 if __name__ == "__main__":
     res = unittest.main(exit=False, verbosity=0).result
     print("ALL PASS" if res.wasSuccessful() else "FAILURES")
