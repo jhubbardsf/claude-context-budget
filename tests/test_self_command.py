@@ -567,6 +567,22 @@ class ProcStart(unittest.TestCase):
         self.assertTrue(m.live_proc_start(os.getpid()))
 
 
+class ShellStatus(unittest.TestCase):
+    def state(self, cn_state, status):
+        with unittest.mock.patch.object(m.cn, "session_state", return_value=cn_state), \
+                unittest.mock.patch.object(m.cn, "registry", return_value={"status": status}):
+            return m.session_state({"pid": 1})
+
+    def test_a_background_command_does_not_make_a_session_busy(self):
+        self.assertEqual(self.state((False, 5), "shell"), (True, 5))
+        self.assertEqual(self.state((True, 5), "idle"), (True, 5))
+
+    def test_busy_waiting_and_gone_are_unchanged(self):
+        self.assertEqual(self.state((False, 5), "busy"), (False, 5))
+        self.assertEqual(self.state((False, 5), "waiting"), (False, 5))
+        self.assertIsNone(self.state(None, "shell"))
+
+
 class Health(unittest.TestCase):
     def run_health(self, beat, regs=(), match=True):
         with unittest.mock.patch.object(m, "read_json", return_value=beat), \
