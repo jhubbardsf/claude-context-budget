@@ -25,6 +25,8 @@ Claude Code hooks that warn the model before auto-compact, keep a reloadable han
 - The model's running Bash `tool_use` is already in the main transcript while it executes. A subagent's calls go under `subagents/`, which is what the main-thread check relies on.
 - `~/.claude/sessions/<pid>.json` has `status` (`busy`/`idle`), `statusUpdatedAt` (ms), `sessionId` and `procStart`.
 - Typing `/compact` mid-turn gets it absorbed as a plain prompt. Typing it at an idle prompt runs it. A keystroke during "Compacting…" cancels it.
+- Typing `/rename` mid-turn runs it right away (measured on 2.1.318, 2026-11-05, through a background attach). `IMMEDIATE` in `self-command.py` holds the commands known to behave this way.
+- Every attached client shares one input box, so a person's half-typed draft and our keystrokes land in the same text, and Enter sends both (2026-11-06: `Whc/rename Task143 ...` went in as a message). Anything typed while a person may be at the keyboard goes through `type_checked`, which proves the box's contents before Enter.
 - Enter has to be its own write: the input tokenizer only splits a CR out of a read chunk shorter than 64 chars.
 - The input box's top border can carry a label (`── ultracode ─`, a session name). The bottom border never does, so the parser anchors on the bottom.
 - Real typed prompts carry `origin.kind: "human"`. Stop-hook feedback is `isMeta`, and the compact summary is `isCompactSummary`.
@@ -42,5 +44,6 @@ Claude Code hooks that warn the model before auto-compact, keep a reloadable han
 
 - `self-command.py` imports `compact-now.py` as a module (importlib, it has a hyphen) and reuses its transport, so changing a compact-now function signature breaks self-command too. `tests/test_self_command.py` loads it the same way.
 - Remote Control facts (2.1.286): a disconnect is a `system`/`informational` record starting `Remote Control disconnected — ...`; the account-switch one says `signed-in claude.ai account or organization changed`. A reconnect is `system`/`bridge_status` `/remote-control is active · ...`. The registry carries `bridgeSessionId` only while connected. `/remote-control` on a connected session opens a Disconnect / Show QR / Continue picker, so it must be gated on the link being down.
+- `procStart` in the registry differs by platform: ps's `lstart` in UTC on macOS, the start time in clock ticks (field 22 of `/proc/<pid>/stat`) on Linux. Until 2026-12-21 only the macOS form was handled, so every `--pid` command and the whole `rc-watch` refused every session on Linux.
 - A brand-new session's box shows a dim `❯ Try "..."` placeholder that plain captures read as a draft; `box_empty` treats that exact shape as empty. A brand-new session may also have no transcript file yet, so verifiers look it up again each time.
 - `docs/self-command-design.md` is the original sketch; `/model` and `/mcp` aren't built.

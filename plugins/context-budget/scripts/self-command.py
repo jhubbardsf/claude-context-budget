@@ -16,8 +16,11 @@ Usage:
   self-command.py rc-sweep [--dry-run]        re-run /remote-control in every live session whose
                                               Remote Control dropped because the signed-in account
                                               changed (cc-account switch, /login)
-  self-command.py rc-watch [--interval 15]    rc-sweep forever; what the LaunchAgent runs
+  self-command.py rc-watch [--interval 15]    rc-sweep forever; what the installed service runs
   self-command.py install-watch | uninstall-watch | status
+                                              (a LaunchAgent on macOS, a systemd user unit on Linux)
+  self-command.py health                      one line; exit 0 when the watcher is alive and can
+                                              recognize this machine's live sessions, 1 when not
   --dry-run                                   resolve and report, type nothing
   --wait                                      with --pid: stay in the foreground and print the result
 
@@ -51,6 +54,8 @@ HOME = os.path.expanduser("~")
 STATE_DIR = os.path.join(HOME, ".claude", "postcompact", ".state")
 LABEL = "dev.joshuahubbard.cc-self-command-rc"
 PLIST = os.path.join(HOME, "Library", "LaunchAgents", LABEL + ".plist")
+UNIT = "cc-self-command-rc.service"
+UNIT_PATH = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "systemd", "user", UNIT)
 
 
 def _load_transport():
@@ -73,6 +78,7 @@ VERIFY_WAIT = 45             # how long a typed command gets to show up in the t
 RC_MAX_TYPED = 2             # /remote-control keystrokes per disconnect before giving up
 RC_MAX_FAILS = 6             # transport failures (unreachable pane, no pane, ...) per disconnect
 RC_LOOKBACK = 24 * 3600      # ignore disconnects older than this
+HEARTBEAT_STALE = 180        # health: a watcher that hasn't finished a pass in this long is down
 RC_ACCOUNT_CHANGED = "Remote Control disconnected — signed-in claude.ai account or organization changed"
 COLORS = ("red", "blue", "green", "yellow", "purple", "orange", "pink", "cyan", "default")
 DENY = {"clear", "exit", "quit", "logout", "login", "permissions", "config", "resume", "init",
@@ -261,9 +267,19 @@ COMMANDS = {
     # name: (argument validator or None for no argument, verifier, already-in-that-state check,
     #        (max typed runs, window seconds))
     "remote-control": (None, verify_rc, already_rc, (4, 3600)),
-    "rename": (valid_title, verify_rename, already_rename, (3, 3600)),
+    "rename": (valid_title, verify_rename, already_rename, (30, 3600)),
     "color": (lambda a: a in COLORS, verify_color, already_color, (6, 3600)),
 }
+
+# Claude Code runs these while a turn is in progress instead of queuing them as a prompt, so they
+# only wait for an empty input box, not for the session to go idle. Mid-turn is when someone is
+# likely to be typing into that box, so these go through type_checked, which tmux panes and
+# background attaches can do. iTerm can't, so an iTerm session still waits for the turn to end.
+IMMEDIATE = {"rename"}
+
+
+def is_immediate(name, target):
+    return name in IMMEDIATE and target[0] in ("bg", "tmux")
 
 
 def parse_command(words):
@@ -336,7 +352,15 @@ def pane_for_tty(tty):
 
 
 def live_proc_start(pid):
-    # Claude Code writes procStart as ps's lstart in UTC; match it (and the C locale's names).
+    # On Linux Claude Code writes procStart as the start time in clock ticks, field 22 of
+    # /proc/<pid>/stat. The command name (field 2) can hold spaces and parens, so split after it.
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/{}/stat".format(pid)) as f:
+                return f.read().rpartition(")")[2].split()[19]
+        except (OSError, IndexError):
+            return None
+    # On macOS it's ps's lstart in UTC; match it (and the C locale's names).
     res = cn.run(["ps", "-o", "lstart=", "-p", str(pid)], timeout=5,
                  env=dict(os.environ, TZ="UTC", LC_ALL="C"))
     return " ".join(res.stdout.split()) if res and res.returncode == 0 and res.stdout.strip() else None
@@ -529,10 +553,65 @@ def styled_screen(target):
 
 # ---- the waiter ----------------------------------------------------------------------------
 
-def type_when_idle(info, text, after, deadline, wanted):
+def box_text(screen):
+    """The input box's text, or None when the box can't be found. Same anchoring as
+    cn.prompt_box_empty, with a wrapped box joined back up."""
+    lines = screen.split("\n")
+    bottom = next((i for i in range(len(lines) - 1, -1, -1) if cn.is_rule(lines[i])), None)
+    if bottom is None:
+        return None
+    width = len(lines[bottom].rstrip())
+    for top in range(bottom - 1, max(bottom - 60, -1), -1):
+        if cn.is_rule(lines[top], labelled=True) and abs(len(lines[top].rstrip()) - width) <= 2:
+            if top + 1 >= bottom or not lines[top + 1].lstrip().startswith("❯"):
+                return None
+            return " ".join(l.strip() for l in lines[top + 1:bottom]).replace("❯", "", 1).strip()
+    return None
+
+
+def send_keys(target, keys, literal=False):
+    kind, ident, _ = target
+    flags = ["-l"] if literal else []
+    if kind == "bg":
+        res = cn.bg_tmux(target, "send-keys", "-t", ident["pane"], *flags, *keys)
+    else:
+        res = cn.run(["tmux", "send-keys", "-t", ident, *flags, *keys], timeout=10)
+    return bool(res and res.returncode == 0)
+
+
+def take_back(target, text, found):
+    """Remove what this helper typed and leave the person's own text in the box. Text they typed
+    during the wait sits after ours, so it's removed with ours and put back."""
+    if found is not None and not found.endswith(text) and found.startswith(text):
+        send_keys(target, ["BSpace"] * len(found))
+        send_keys(target, [found[len(text):]], literal=True)
+    else:
+        send_keys(target, ["BSpace"] * len(text))
+
+
+def type_checked(target, text):
+    """Type text, read the box back, and press Enter only if the box holds exactly that text.
+    Someone typing at the same moment shares this box, and Enter would send their draft with our
+    command stuck to it (hit 2026-11-05: "Whc/rename Task143 ..." went in as a message). Returns
+    (outcome, detail), where outcome is "typed", "draft" or "failed"."""
+    if not send_keys(target, [text], literal=True):
+        return "failed", "text write failed"
+    time.sleep(0.6)  # Enter has to be its own write
+    ok, screen = cn.pane(target, "read")
+    found = box_text(screen) if ok else None
+    if found is not None and "".join(found.split()) == "".join(text.split()):
+        if send_keys(target, ["Enter"]):
+            return "typed", "box held exactly the command"
+        return "failed", "Enter write failed"
+    take_back(target, text, found)
+    return "draft", "box read {!r}, took the command back out".format((found or "")[:60])
+
+
+def type_when_idle(info, text, after, deadline, wanted, immediate=False):
     """cn.type_at_idle_prompt without the compact-specific rules: an already-idle session is fine
     when `after` is 0, later human input doesn't cancel (wanted() decides that), and a pending
-    compact-now request always wins."""
+    compact-now request always wins. `immediate` skips the idle wait for commands in IMMEDIATE; the
+    input box still has to be empty, twice in a row, and type_checked proves it before Enter."""
     target = info["target"]
     fails, unsure_since = 0, None
     while time.time() < deadline:
@@ -544,13 +623,14 @@ def type_when_idle(info, text, after, deadline, wanted):
         if state is None:
             return "session gone"
         idle, updated = state
-        if not idle or (after and updated / 1000.0 < after):
-            unsure_since = None
-            time.sleep(1)
-            continue
-        time.sleep(1.0)
-        if cn.session_state(info) != (True, updated):
-            continue
+        if not immediate:
+            if not idle or (after and updated / 1000.0 < after):
+                unsure_since = None
+                time.sleep(1)
+                continue
+            time.sleep(1.0)
+            if cn.session_state(info) != (True, updated):
+                continue
         ok, screen = cn.pane(target, "read")
         if not ok:
             fails += 1
@@ -567,13 +647,30 @@ def type_when_idle(info, text, after, deadline, wanted):
                 return "prompt box held a draft" if empty is False else "prompt box not recognized"
             time.sleep(2)
             continue
+        if immediate:
+            time.sleep(0.5)
+            ok, screen = cn.pane(target, "read")
+            if not ok or box_empty(screen, target) is not True:
+                continue
         if not wanted() or compact_pending(info["sid"]):
             continue
-        if cn.session_state(info) != (True, updated):
+        if not immediate and cn.session_state(info) != (True, updated):
             continue
         if target[0] != "bg" and cn.claude_tty(info.get("pid")) != target[2]:
             continue
         info["typed_status_at"] = updated
+        if immediate:
+            outcome, detail = type_checked(target, text)
+            log("typed {!r} into {}: {} ({})".format(text[:60], info["sid"][:8], outcome, detail))
+            if outcome == "typed":
+                return "typed"
+            if outcome == "failed":
+                return "type failed: " + detail
+            unsure_since = unsure_since or time.time()
+            if time.time() - unsure_since > cn.DRAFT_TIMEOUT:
+                return "prompt box held a draft"
+            time.sleep(2)
+            continue
         ok, detail = cn.pane(target, "type", text)
         log("typed {!r} into {}: {} ({})".format(text[:60], info["sid"][:8], ok, detail))
         return "typed" if ok else "type failed: " + detail
@@ -651,11 +748,13 @@ def run_command(info, name, arg, text, after, wanted=lambda: True):
         base = wanted
         wanted = lambda: base() and rc_needed(info)  # noqa: E731
     deadline = time.time() + IDLE_WAIT
+    immediate = is_immediate(name, target)
     detach = False
     try:
         if target[0] == "bg":
-            # Attach only once the worker's turn is over, same as compact-now.
-            while time.time() < deadline:
+            # Attach only once the worker's turn is over, same as compact-now, unless the command
+            # is one Claude Code runs mid-turn.
+            while not immediate and time.time() < deadline:
                 if compact_pending(info["sid"]):
                     return "deferred to compact-now", False
                 if not wanted():
@@ -667,12 +766,13 @@ def run_command(info, name, arg, text, after, wanted=lambda: True):
                     break
                 time.sleep(1)
             else:
-                return "background session never went idle", False
+                if not immediate:
+                    return "background session never went idle", False
             ok, detail = cn.open_background_pane(info)
             if not ok:
                 return detail, False
         offset = tx_size(info)
-        outcome = type_when_idle(info, text, after, deadline, wanted)
+        outcome = type_when_idle(info, text, after, deadline, wanted, immediate)
         if outcome != "typed":
             return outcome, False
         typed_at = time.time()
@@ -811,12 +911,17 @@ def cmd_self(words, dry):
         time.sleep(0.3)
         info["transcript"] = info["transcript"] or cn.find_transcript(sid)
     if dry:
-        print("dry run: would type {!r} into {} after this turn ends".format(text, info["target"][0]))
+        when = "within seconds" if is_immediate(name, info["target"]) else "after this turn ends"
+        print("dry run: would type {!r} into {} {}".format(text, info["target"][0], when))
         return 0
     code = launch(info, name, arg, text, time.time())
     if code == 0 and not COMMANDS[name][2](info, arg):
-        print("Queued: {} will be typed into this session once this turn ends, then verified. "
-              "End the turn now.".format(text))
+        if is_immediate(name, info["target"]):
+            print("Queued: {} will be typed into this session within seconds, then verified. "
+                  "Keep working.".format(text))
+        else:
+            print("Queued: {} will be typed into this session once this turn ends, then verified. "
+                  "End the turn now.".format(text))
     return code
 
 
@@ -1011,6 +1116,27 @@ def _code_mtimes():
     return out
 
 
+def heartbeat_path():
+    return os.path.join(STATE_DIR, "rc-watch.heartbeat.json")
+
+
+def health(now=None):
+    """(ok, one line). A live process isn't enough: until 2026-12-21 the watcher ran on Linux and
+    refused every session there, so this also asks whether it can recognize the live ones."""
+    now = now or time.time()
+    beat = read_json(heartbeat_path(), None)
+    if not isinstance(beat, dict) or not isinstance(beat.get("ts"), (int, float)):
+        return False, "the Remote Control watcher has never run here"
+    age = now - beat["ts"]
+    if age > HEARTBEAT_STALE:
+        return False, "the Remote Control watcher hasn't finished a pass in {}s".format(int(age))
+    regs = [r for r in live_registries() if r.get("procStart")]
+    # One mismatch is a reused pid after a crash. Every session failing means the check is broken.
+    if regs and not any(proc_matches(r) for r in regs):
+        return False, "the Remote Control watcher is running but can't recognize any of the {} live session(s)".format(len(regs))
+    return True, "the Remote Control watcher is running (last pass {}s ago, {} live session(s))".format(max(0, int(age)), len(regs))
+
+
 def rc_watch(interval):
     log("rc-watch started (every {}s, pid {})".format(interval, os.getpid()))
     started_code = _code_mtimes()
@@ -1025,6 +1151,7 @@ def rc_watch(interval):
                                       "--interval", str(interval)])
         try:
             rc_sweep(quiet=True)
+            cn.write_json(heartbeat_path(), {"ts": time.time(), "pid": os.getpid()})
             while True:  # reap the short-lived intermediate children daemonize() leaves
                 try:
                     pid_, _ = os.waitpid(-1, os.WNOHANG)
@@ -1072,15 +1199,60 @@ def launchctl(*args):
     return subprocess.run(["launchctl"] + list(args), capture_output=True, text=True, timeout=15)
 
 
+def unit_text(script):
+    # systemd expands % and splits on whitespace, so the paths are quoted and % is doubled.
+    q = lambda v: '"{}"'.format(v.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%"))  # noqa: E731
+    env = "Environment=" + q("PATH=" + os.path.join(HOME, ".local", "bin") + ":/usr/local/bin:/usr/bin:/bin")
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        env += "\nEnvironment=" + q("CLAUDE_CONFIG_DIR=" + os.environ["CLAUDE_CONFIG_DIR"])
+    return """[Unit]
+Description=Reconnect Claude Code Remote Control after an account switch (self-command.py rc-watch)
+
+[Service]
+ExecStart=/usr/bin/python3 {script} rc-watch
+{env}
+Restart=on-failure
+RestartSec=60
+# A stop must not kill a waiter that's halfway through typing into a session; waiters end by themselves.
+KillMode=process
+
+[Install]
+WantedBy=default.target
+""".format(script=q(script).replace("$", "$$"), env=env)
+
+
+def systemctl(*args):
+    try:
+        return subprocess.run(["systemctl", "--user"] + list(args), capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return subprocess.CompletedProcess(args, 127, "", str(e))
+
+
+def install_watch_linux(script):
+    os.makedirs(os.path.dirname(UNIT_PATH), exist_ok=True)
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(UNIT_PATH, "w") as f:
+        f.write(unit_text(script))
+    for args in (("daemon-reload",), ("enable", UNIT), ("restart", UNIT)):
+        res = systemctl(*args)
+        if res.returncode != 0:
+            say("systemctl --user {} failed: {}".format(" ".join(args), res.stderr.strip()))
+            return 3
+    print("installed {} -> {}\nlog: {}".format(UNIT, script, os.path.join(STATE_DIR, "self-command.log")))
+    return 0
+
+
 def install_watch():
-    if sys.platform != "darwin":
-        say("install-watch sets up a LaunchAgent (macOS). Elsewhere, run `rc-watch` under your own supervisor.")
+    if sys.platform != "darwin" and not sys.platform.startswith("linux"):
+        say("install-watch supports macOS and Linux. Elsewhere, run `rc-watch` under your own supervisor.")
         return 3
     script = os.path.realpath(__file__)
     if "/plugins/cache/" in script:
-        say("refusing to point the LaunchAgent at a plugin cache copy ({}); it's replaced on every plugin "
+        say("refusing to point the service at a plugin cache copy ({}); it's replaced on every plugin "
             "update. Run install-watch from ~/.claude/hooks (install.sh) or a stable checkout.".format(script))
         return 3
+    if sys.platform != "darwin":
+        return install_watch_linux(script)
     os.makedirs(os.path.dirname(PLIST), exist_ok=True)
     os.makedirs(STATE_DIR, exist_ok=True)
     domain = "gui/{}".format(os.getuid())
@@ -1104,11 +1276,19 @@ def install_watch():
 def uninstall_watch():
     if sys.platform == "darwin":
         launchctl("bootout", "gui/{}/{}".format(os.getuid(), LABEL))
+    else:
+        systemctl("disable", "--now", UNIT)
     try:
-        os.remove(PLIST)
+        os.remove(PLIST if sys.platform == "darwin" else UNIT_PATH)
     except OSError:
         pass
-    print("removed " + LABEL)
+    if sys.platform != "darwin":
+        systemctl("daemon-reload")
+    try:
+        os.remove(heartbeat_path())
+    except OSError:
+        pass
+    print("removed " + (LABEL if sys.platform == "darwin" else UNIT))
     return 0
 
 
@@ -1118,12 +1298,15 @@ def status():
         loaded = launchctl("print", "gui/{}/{}".format(os.getuid(), LABEL)).returncode == 0
         m = re.search(r"<string>(/[^<]*self-command\.py)</string>", open(PLIST).read()) if os.path.exists(PLIST) else None
         script = m.group(1) if m else None
+    else:
+        loaded = systemctl("is-active", "--quiet", UNIT).returncode == 0
     print("watcher: {}{}".format("loaded" if loaded else "not loaded",
                                  "" if not script else " -> {}{}".format(script, "" if os.path.exists(script) else " (MISSING)")))
     if not cn:
         print("compact-now.py couldn't be loaded next to this script: {}".format(_CN_ERROR))
         return 3
     print("config dir: {}".format(cn.config_dir()))
+    print("health: " + health()[1])
     for reg, _, key in rc_candidates():
         ok, why = rc_should_try(reg["sessionId"], key)
         print("needs /remote-control: {} ({}){}".format(reg.get("name") or reg["sessionId"][:8], reg["pid"],
@@ -1151,6 +1334,10 @@ def main(argv):
     if not cn:
         say("compact-now.py must sit next to this script ({}): {}".format(HERE, _CN_ERROR))
         return 0 if argv[0] == "rc-watch" else 3  # exit 0 stops the LaunchAgent's KeepAlive
+    if argv[0] == "health":
+        ok, line = health()
+        print(line)
+        return 0 if ok else 1
     if argv[0] == "rc-sweep":
         rc_sweep(dry=dry)
         return 0

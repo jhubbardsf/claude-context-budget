@@ -132,7 +132,7 @@ case "$mode" in
     say "UserPromptSubmit hooks right away; the mid-turn PostToolBatch warning can take a while"
     say "to reach them, so restart a session if you want it there now."
     say "Optional: python3 $(q "$dest/self-command.py") install-watch re-runs /remote-control in"
-    say "sessions that lose Remote Control when the signed-in account changes (macOS LaunchAgent)."
+    say "sessions that lose Remote Control when the signed-in account changes (LaunchAgent, or systemd user unit on Linux)."
     say "A running watcher restarts itself when these scripts change."
     chezmoi_hint
     ;;
@@ -153,6 +153,13 @@ case "$mode" in
       run launchctl bootout "gui/$(id -u)/dev.joshuahubbard.cc-self-command-rc" 2>/dev/null || true
       run rm -f "$rc_plist"
       say "  - Remote Control watcher (LaunchAgent) removed"
+    fi
+    rc_unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/cc-self-command-rc.service"
+    if [ -f "$rc_unit" ] && grep -qF "$dest/self-command.py" "$rc_unit"; then
+      run systemctl --user disable --now cc-self-command-rc.service 2>/dev/null || true
+      run rm -f "$rc_unit"
+      run systemctl --user daemon-reload 2>/dev/null || true
+      say "  - Remote Control watcher (systemd user unit) removed"
     fi
     say "Handoffs and state in ~/.claude/postcompact are left alone."
     chezmoi_hint
