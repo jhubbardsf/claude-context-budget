@@ -607,6 +607,16 @@ def type_checked(target, text):
     return "draft", "box read {!r}, took the command back out".format((found or "")[:60])
 
 
+def session_state(info):
+    """cn.session_state, except "shell" counts as idle too: the turn is over and the prompt is free,
+    but a background command or Monitor is still running. A session that always keeps a Monitor
+    armed never reads "idle", so waiting for that would mean never reconnecting it."""
+    state = cn.session_state(info)
+    if state is None or state[0]:
+        return state
+    return (cn.registry(info["pid"]) or {}).get("status") == "shell", state[1]
+
+
 def type_when_idle(info, text, after, deadline, wanted, immediate=False):
     """cn.type_at_idle_prompt without the compact-specific rules: an already-idle session is fine
     when `after` is 0, later human input doesn't cancel (wanted() decides that), and a pending
@@ -619,7 +629,7 @@ def type_when_idle(info, text, after, deadline, wanted, immediate=False):
             return "deferred to compact-now"
         if not wanted():
             return "no longer needed"
-        state = cn.session_state(info)
+        state = session_state(info)
         if state is None:
             return "session gone"
         idle, updated = state
@@ -629,7 +639,7 @@ def type_when_idle(info, text, after, deadline, wanted, immediate=False):
                 time.sleep(1)
                 continue
             time.sleep(1.0)
-            if cn.session_state(info) != (True, updated):
+            if session_state(info) != (True, updated):
                 continue
         ok, screen = cn.pane(target, "read")
         if not ok:
@@ -654,7 +664,7 @@ def type_when_idle(info, text, after, deadline, wanted, immediate=False):
                 continue
         if not wanted() or compact_pending(info["sid"]):
             continue
-        if not immediate and cn.session_state(info) != (True, updated):
+        if not immediate and session_state(info) != (True, updated):
             continue
         if target[0] != "bg" and cn.claude_tty(info.get("pid")) != target[2]:
             continue
@@ -759,7 +769,7 @@ def run_command(info, name, arg, text, after, wanted=lambda: True):
                     return "deferred to compact-now", False
                 if not wanted():
                     return "no longer needed", False
-                state = cn.session_state(info)
+                state = session_state(info)
                 if state is None:
                     return "background worker identity changed", False
                 if state[0] and state[1] / 1000.0 >= (after or 0):
