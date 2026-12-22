@@ -568,19 +568,18 @@ class ProcStart(unittest.TestCase):
 
 
 class ShellStatus(unittest.TestCase):
-    def state(self, cn_state, status):
-        with unittest.mock.patch.object(m.cn, "session_state", return_value=cn_state), \
-                unittest.mock.patch.object(m.cn, "registry", return_value={"status": status}):
-            return m.session_state({"pid": 1})
+    def state(self, status):
+        reg = {"sessionId": "S", "procStart": "P", "status": status, "statusUpdatedAt": 5}
+        with unittest.mock.patch.object(m.cn, "registry", return_value=reg):
+            return m.cn.session_state({"pid": 1, "sid": "S", "proc_start": "P"})
 
     def test_a_background_command_does_not_make_a_session_busy(self):
-        self.assertEqual(self.state((False, 5), "shell"), (True, 5))
-        self.assertEqual(self.state((True, 5), "idle"), (True, 5))
+        self.assertEqual(self.state("shell"), (True, 5))
+        self.assertEqual(self.state("idle"), (True, 5))
 
-    def test_busy_waiting_and_gone_are_unchanged(self):
-        self.assertEqual(self.state((False, 5), "busy"), (False, 5))
-        self.assertEqual(self.state((False, 5), "waiting"), (False, 5))
-        self.assertIsNone(self.state(None, "shell"))
+    def test_running_or_waiting_sessions_are_not_idle(self):
+        self.assertEqual(self.state("busy"), (False, 5))
+        self.assertEqual(self.state("waiting"), (False, 5))
 
 
 class Health(unittest.TestCase):

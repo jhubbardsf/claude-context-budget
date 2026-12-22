@@ -13,8 +13,8 @@ It never types while the turn is running. Measured 2026-09-26: "/compact" typed 
 script's own Bash call was still running reached Claude Code as a plain prompt and was
 absorbed into the turn. So the model's call only queues the request and starts a detached
 waiter. The waiter types once Claude Code's own session registry
-(~/.claude/sessions/<pid>.json) reads "idle", i.e. the turn is over, stop hooks included. Typed
-at an idle prompt, /compact runs like a human typed it (verified end to end in tmux).
+(~/.claude/sessions/<pid>.json) reads "idle", or "shell" when a background command or Monitor is
+still running: either way the turn is over, stop hooks included. Typed at an idle prompt, /compact runs like a human typed it (verified end to end in tmux).
 
 Model usage, as the LAST tool call of a turn, after writing the handoff:
     python3 <this file> [--continue] [--dry-run]
@@ -418,7 +418,9 @@ def session_state(info):
             (reg.get("kind") != "bg" or reg.get("jobId") != target[1]["job_id"] or
              not background_worker_matches(info)):
         return None
-    return reg.get("status") == "idle", reg.get("statusUpdatedAt") or 0
+    # "shell": the turn is over but a background command or Monitor is still running. A session that
+    # always keeps a Monitor armed never reads "idle", so waiting for that means giving up on it.
+    return reg.get("status") in ("idle", "shell"), reg.get("statusUpdatedAt") or 0
 
 
 def iso_epoch(value):
