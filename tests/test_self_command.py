@@ -548,6 +548,25 @@ class Incremental(unittest.TestCase):
             self.assertEqual(m.rc_state(path)[0], "active")
 
 
+class ProcStart(unittest.TestCase):
+    def test_linux_reads_ticks_from_proc_stat(self):
+        # field 22; the command name holds a space and a paren to catch a naive split
+        stat = "42 (cla ude) x) S " + " ".join(str(n) for n in range(4, 53)) + "\n"
+        with unittest.mock.patch.object(m.sys, "platform", "linux"), \
+                unittest.mock.patch("builtins.open", unittest.mock.mock_open(read_data=stat)):
+            self.assertEqual(m.live_proc_start(42), "22")
+            self.assertTrue(m.proc_matches({"pid": 42, "procStart": "22"}))
+            self.assertFalse(m.proc_matches({"pid": 42, "procStart": "23"}))
+
+    def test_linux_gone_process_never_matches(self):
+        with unittest.mock.patch.object(m.sys, "platform", "linux"), \
+                unittest.mock.patch("builtins.open", side_effect=FileNotFoundError):
+            self.assertFalse(m.proc_matches({"pid": 42, "procStart": "22"}))
+
+    def test_own_process_has_a_start(self):
+        self.assertTrue(m.live_proc_start(os.getpid()))
+
+
 if __name__ == "__main__":
     res = unittest.main(exit=False, verbosity=0).result
     print("ALL PASS" if res.wasSuccessful() else "FAILURES")

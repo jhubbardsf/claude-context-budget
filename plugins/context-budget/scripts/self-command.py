@@ -346,7 +346,15 @@ def pane_for_tty(tty):
 
 
 def live_proc_start(pid):
-    # Claude Code writes procStart as ps's lstart in UTC; match it (and the C locale's names).
+    # On Linux Claude Code writes procStart as the start time in clock ticks, field 22 of
+    # /proc/<pid>/stat. The command name (field 2) can hold spaces and parens, so split after it.
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/{}/stat".format(pid)) as f:
+                return f.read().rpartition(")")[2].split()[19]
+        except (OSError, IndexError):
+            return None
+    # On macOS it's ps's lstart in UTC; match it (and the C locale's names).
     res = cn.run(["ps", "-o", "lstart=", "-p", str(pid)], timeout=5,
                  env=dict(os.environ, TZ="UTC", LC_ALL="C"))
     return " ".join(res.stdout.split()) if res and res.returncode == 0 and res.stdout.strip() else None
