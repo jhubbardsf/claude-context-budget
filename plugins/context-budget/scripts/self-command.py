@@ -77,8 +77,10 @@ IDLE_WAIT = 30 * 60          # how long one waiter waits for the session to go i
 VERIFY_WAIT = 45             # how long a typed command gets to show up in the transcript
 RC_MAX_TYPED = 2             # /remote-control keystrokes per disconnect before giving up
 RC_MAX_FAILS = 6             # transport failures (unreachable pane, no pane, ...) per disconnect
+RC_SETTLE = 30               # after a disconnect, how long Claude Code gets to shut the old link down
 RC_LOOKBACK = 24 * 3600      # ignore disconnects older than this
 HEARTBEAT_STALE = 180        # health: a watcher that hasn't finished a pass in this long is down
+RC_NOT_READY = "Remote Control wasn't ready"
 RC_ACCOUNT_CHANGED = "Remote Control disconnected — signed-in claude.ai account or organization changed"
 COLORS = ("red", "blue", "green", "yellow", "purple", "orange", "pink", "cyan", "default")
 DENY = {"clear", "exit", "quit", "logout", "login", "permissions", "config", "resume", "init",
@@ -169,6 +171,16 @@ def rc_state(transcript, since=0):
     return result
 
 
+def rc_settle_left(transcript, now=None):
+    """Seconds until /remote-control is safe to type. For about 10 seconds after a disconnect it opens
+    a "Remote Control isn't connected" dialog instead of reconnecting, and the session does nothing
+    until someone closes it."""
+    st = rc_state(transcript) if transcript else None
+    if not st or st[0] == "active":
+        return 0
+    return min(RC_SETTLE, max(0, st[1] + RC_SETTLE - (now or time.time())))
+
+
 def records_after(transcript, offset):
     """Parsed records appended after byte `offset`."""
     try:
@@ -223,7 +235,10 @@ def verify_rc(info, arg, typed_at, offset):
             return True, "Remote Control is active"
         if rec.get("subtype") == "informational" and content.startswith("Remote Control disconnected"):
             return False, "Remote Control reported a disconnect after the command"
-    if (cn.registry(info["pid"]) or {}).get("bridgeSessionId"):
+    # Typed into a session that was already connected, the command opens a dialog and the registry says
+    # "connected" the whole time, so give the dialog time to show and don't call it done while it's up.
+    if (cn.registry(info["pid"]) or {}).get("bridgeSessionId") and time.time() - typed_at >= 3 and \
+            not our_dialog_open(info, typed_at):
         return True, "Remote Control is active (registry)"
     return None, ""
 
@@ -614,11 +629,15 @@ def type_when_idle(info, text, after, deadline, wanted, immediate=False):
     input box still has to be empty, twice in a row, and type_checked proves it before Enter."""
     target = info["target"]
     fails, unsure_since = 0, None
+    settling = lambda: text == "/remote-control" and rc_settle_left(tx(info)) > 0  # noqa: E731
     while time.time() < deadline:
         if compact_pending(info["sid"]):
             return "deferred to compact-now"
         if not wanted():
             return "no longer needed"
+        if settling():
+            time.sleep(1)
+            continue
         state = cn.session_state(info)
         if state is None:
             return "session gone"
@@ -652,7 +671,7 @@ def type_when_idle(info, text, after, deadline, wanted, immediate=False):
             ok, screen = cn.pane(target, "read")
             if not ok or box_empty(screen, target) is not True:
                 continue
-        if not wanted() or compact_pending(info["sid"]):
+        if not wanted() or compact_pending(info["sid"]) or settling():
             continue
         if not immediate and cn.session_state(info) != (True, updated):
             continue
@@ -708,26 +727,58 @@ def send_escape(target):
     return bool(res and res.returncode == 0)
 
 
-def back_out_of_rc_picker(info, typed_at):
-    """/remote-control on a session that reconnected under us opens its Disconnect / Show QR /
-    Continue picker and leaves the session "waiting". Press Esc (= Continue) only when that exact
-    picker is on screen, the session went "waiting" right after our keystrokes, and nobody has
-    typed since."""
+RC_DIALOG_FOOTER = re.compile(r"\besc to (?:close|continue)\b", re.IGNORECASE)
+
+
+def our_dialog_open(info, typed_at):
+    """True while a dialog that opened right after our keystrokes is still up. A permission prompt or
+    a question has its own waitingFor and never counts."""
     reg = cn.registry(info["pid"]) or {}
-    if reg.get("sessionId") != info["sid"] or reg.get("status") != "waiting" or reg.get("waitingFor"):
-        return False
-    if (reg.get("statusUpdatedAt") or 0) / 1000.0 < typed_at - 1 or \
-            (reg.get("statusUpdatedAt") or 0) / 1000.0 > typed_at + 15:
-        return False
-    if cn.user_acted_since(tx(info), typed_at + 0.5):
+    return reg.get("sessionId") == info["sid"] and reg.get("status") == "waiting" and \
+        reg.get("waitingFor") in (None, "", "dialog open") and \
+        typed_at - 1 <= (reg.get("statusUpdatedAt") or 0) / 1000.0 <= typed_at + 15
+
+
+def back_out_of_rc_picker(info, typed_at):
+    """/remote-control opens a dialog instead of reconnecting when the session is already connected
+    (Disconnect / Show QR / Continue) or its old link is still shutting down ("Remote Control isn't
+    connected."). Either one leaves the session "waiting". Press Esc (= Continue) only when that
+    dialog is on screen, it opened right after our keystrokes, and nobody has typed since."""
+    if not our_dialog_open(info, typed_at) or cn.user_acted_since(tx(info), typed_at + 0.5):
         return False
     ok, screen = cn.pane(info["target"], "read")
     tail = "\n".join([l for l in (screen.splitlines() if ok else []) if l.strip()][-8:])
-    if "Disconnect this session" not in tail or "Esc to continue" not in tail:
+    if "Disconnect this session" not in tail or not RC_DIALOG_FOOTER.search(tail):
         return False
     sent = send_escape(info["target"])
-    log("/remote-control opened its picker in {}; sent Esc: {}".format(info["sid"][:8], sent))
+    log("/remote-control opened its dialog in {}; sent Esc: {}".format(info["sid"][:8], sent))
     return sent
+
+
+def alert_stuck(info):
+    """Tell the user a session is frozen, through the same optional alert script cc-account uses."""
+    name = info.get("name") or info["sid"][:8]
+    log("ALERT {} ({}) is stuck on the dialog /remote-control opened".format(info["sid"][:8], name))
+    script = os.path.join(HOME, ".claude", "skills", "alert", "alert.sh")
+    if not os.access(script, os.R_OK):
+        return
+    try:
+        subprocess.Popen(["bash", script, "start", "4", "The Claude session {} is stuck on a Remote Control "
+                          "dialog. Press Escape in it.".format(name), "1800"], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as e:
+        log("alert failed: {}".format(e))
+
+
+def after_backing_out(info, typed_at):
+    """The result once Esc was sent, or None when the dialog is still up a few seconds later."""
+    for _ in range(5):
+        if not our_dialog_open(info, typed_at):
+            if rc_needed(info):
+                return RC_NOT_READY + "; closed its dialog with Esc"
+            return "Remote Control was already back; closed its picker with Esc"
+        time.sleep(1)
+    return None
 
 
 def rc_needed(info):
@@ -783,8 +834,13 @@ def run_command(info, name, arg, text, after, wanted=lambda: True):
             if ok is not None:
                 return ("verified: " + why) if ok else ("failed: " + why), True
             if name == "remote-control" and back_out_of_rc_picker(info, typed_at):
-                return "Remote Control was already back; closed its picker with Esc", True
+                closed = after_backing_out(info, typed_at)
+                if closed:
+                    return closed, True
             time.sleep(1)
+        if name == "remote-control" and our_dialog_open(info, typed_at):
+            alert_stuck(info)
+            return "typed, but the dialog it opened is still open", True
         return "typed, but nothing confirmed it within {}s".format(VERIFY_WAIT), True
     finally:
         if target[0] == "bg":
@@ -1001,6 +1057,8 @@ def rc_note(sid, key, kind):
 
 
 def rc_outcome_kind(result, typed):
+    if result.startswith(RC_NOT_READY):
+        return "waits"  # nothing is wrong with the session; it was only too early
     if typed:
         return "typed"
     return "waits" if any(result.startswith(w) for w in WAIT_OUTCOMES) else "fails"
@@ -1026,6 +1084,9 @@ def rc_sweep(dry=False, quiet=False):
                 log("rc-sweep skip {}: {}".format(label, why))
 
         ok, why = rc_should_try(sid, key)
+        left = rc_settle_left(transcript)
+        if ok and left:
+            ok, why = False, "disconnected moments ago; waiting {}s for the old link to shut down".format(int(left) + 1)
         if not ok:
             if not quiet:
                 print("skip {}: {}".format(label, why))
