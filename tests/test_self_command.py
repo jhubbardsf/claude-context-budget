@@ -219,6 +219,48 @@ class Sweep(unittest.TestCase):
                 patch.object(m.cn, "registry", return_value={}):
             self.assertEqual(m.rc_sweep(dry=True, quiet=True), 0)
 
+    def queued(self, age):
+        """Whether a sweep would type into a session that lost Remote Control `age` seconds ago."""
+        now = time.time()
+        m._RC_INC.clear()
+        self.session("s-account", [sysrec("informational", ACCOUNT, now - age, "d1")])
+        fake = ({"pid": str(os.getpid()), "sid": "s-account", "proc_start": "x",
+                 "target": ["bg", {"job_id": "abc"}, None], "transcript": None, "name": "s"}, "")
+        with patch.object(m, "resolve", return_value=fake), patch.object(m.cn, "registry", return_value={}), \
+                patch("builtins.print") as out:
+            m.rc_sweep(dry=True)
+        return any("would type" in str(c) for c in out.call_args_list)
+
+    def test_sweep_waits_for_the_old_connection_to_shut_down(self):
+        # 2026-12-22: typed 3 to 8 s after an account switch, /remote-control opened a dialog and froze
+        # five sessions for hours.
+        for age in (0, 3, 8, m.RC_SETTLE - 3):
+            self.assertFalse(self.queued(age), age)
+        self.assertTrue(self.queued(m.RC_SETTLE + 2))
+        self.assertGreaterEqual(m.RC_SETTLE, 20)
+
+    def test_typing_waits_too_whoever_asked(self):
+        # --pid and self mode don't go through the sweep, and a second switch can land while one waits.
+        now = time.time()
+        for age, text, want in ((3, "/remote-control", []), (3, "/color red", ["/color red"]),
+                                (m.RC_SETTLE + 2, "/remote-control", ["/remote-control"])):
+            m._RC_INC.clear()
+            self.session("s1", [sysrec("informational", ACCOUNT, now - age, "d1")])
+            info = {"sid": "s1", "pid": "1", "target": ["tmux", "%1", None],
+                    "transcript": os.path.join(self.cfg, "projects", "p", "s1.jsonl")}
+            sent, rule = [], "─" * 100
+
+            def pane(_target, mode, typed=""):
+                if mode == "type":
+                    sent.append(typed)
+                return True, "{0}\n❯ \n{0}\n".format(rule)
+            with patch.object(m, "compact_pending", return_value=False), \
+                    patch.object(m.cn, "session_state", return_value=(True, 1000)), \
+                    patch.object(m.cn, "claude_tty", return_value=None), \
+                    patch.object(m.cn, "pane", side_effect=pane), patch.object(m.time, "sleep"):
+                m.type_when_idle(info, text, 0, time.time() + 0.2, lambda: True)
+            self.assertEqual(sent, want, (age, text))
+
     def test_busy_when_compact_pending_or_locked(self):
         os.makedirs(self.state, exist_ok=True)
         self.assertIsNone(m.busy_reason("s1"))
@@ -460,8 +502,18 @@ class PromptBox(unittest.TestCase):
 
 
 class Picker(unittest.TestCase):
-    PICKER = ("   Remote Control\n   This session is available ...\n     Disconnect this session\n"
-              "     Show QR code\n   ❯ Continue\n   Enter to select · Esc to continue\n")
+    # Both captured from Claude Code 2.1.355/2.1.356 on 2026-12-22. The registry says "waiting" with
+    # waitingFor "dialog open" while either one is up.
+    PICKER = ("  Remote Control\n  This session is available in the Claude mobile app and at https://claude.ai/x.\n"
+              "    Disconnect this session\n    Show QR code   Scan with your phone to open this session\n"
+              "  ❯ Continue\n  ↑/↓ to navigate · enter to select · esc to close\n")
+    NOT_READY = ("  Remote Control\n\n  × Remote Control isn't connected.\n  signed-in claude.ai account or "
+                 "organization changed on this machine — run /remote-control ...\n\n  To try again, choose "
+                 "Continue, wait about 10 seconds for Remote Control to turn off, then run /remote-control.\n\n"
+                 "    Disconnect this session   Can archive it now and stop a later --resume reconnecting it\n"
+                 "  ❯ Continue\n\n  ↑/↓ to navigate · enter to select · esc to close\n")
+    OLD_FOOTER = PICKER.replace("esc to close", "Esc to continue")  # 2.1.286
+    WAITING = {"status": "waiting", "statusUpdatedAt": 1001000, "waitingFor": "dialog open"}
 
     def run_backout(self, reg, screen=None, acted=False):
         info = {"pid": "1", "sid": "s1abcdef", "target": ["tmux", "%0", "/dev/ttys1"], "transcript": "/x"}
@@ -473,15 +525,64 @@ class Picker(unittest.TestCase):
         return got, esc.call_count
 
     def test_backs_out_of_our_own_picker(self):
+        for screen in (self.PICKER, self.NOT_READY, self.OLD_FOOTER):
+            self.assertEqual(self.run_backout(self.WAITING, screen), (True, 1), screen)
         self.assertEqual(self.run_backout({"status": "waiting", "statusUpdatedAt": 1001000}), (True, 1))
 
     def test_leaves_other_prompts_alone(self):
-        waiting = {"status": "waiting", "statusUpdatedAt": 1001000}
-        self.assertEqual(self.run_backout(dict(waiting, waitingFor="permission")), (False, 0))
+        waiting = self.WAITING
+        self.assertEqual(self.run_backout(dict(waiting, waitingFor="permission prompt")), (False, 0))
         self.assertEqual(self.run_backout({"status": "busy", "statusUpdatedAt": 1001000}), (False, 0))
-        self.assertEqual(self.run_backout({"status": "waiting", "statusUpdatedAt": 1100000}), (False, 0))  # too late
+        self.assertEqual(self.run_backout(dict(waiting, statusUpdatedAt=1100000)), (False, 0))  # too late
         self.assertEqual(self.run_backout(waiting, acted=True), (False, 0))  # the user typed since
-        self.assertEqual(self.run_backout(waiting, screen="  Allow this?\n  Esc to cancel\n"), (False, 0))
+        self.assertEqual(self.run_backout(waiting, screen="  Allow this?\n  esc to close\n"), (False, 0))
+
+    def run_rc(self, screens, needed=True, bridge=None):
+        """run_command for /remote-control on a session whose dialog opens; `screens` is the registry
+        status after each Esc."""
+        info = {"pid": "1", "sid": "s1abcdef", "name": "n", "target": ["tmux", "%0", None], "transcript": "/x"}
+        st = {"status": "waiting", "now": 1000.0}
+
+        def registry(_pid):
+            return {"sessionId": "s1abcdef", "status": st["status"], "statusUpdatedAt": 1000500,
+                    "bridgeSessionId": bridge,
+                    "waitingFor": "dialog open" if st["status"] == "waiting" else None}
+
+        def esc(_target):
+            st["status"] = screens["after_esc"]
+            return True
+
+        def sleep(s):
+            st["now"] += s
+        with patch.object(m, "type_when_idle", return_value="typed"), patch.object(m, "tx_size", return_value=0), \
+                patch.object(m, "records_after", return_value=[]), patch.object(m.cn, "registry", side_effect=registry), \
+                patch.object(m.cn, "pane", return_value=(True, screens["screen"])), \
+                patch.object(m.cn, "user_acted_since", return_value=False), \
+                patch.object(m, "send_escape", side_effect=esc), patch.object(m, "rc_needed", return_value=needed), \
+                patch.object(m, "alert_stuck") as alert, \
+                patch.object(m.time, "time", side_effect=lambda: st["now"]), patch.object(m.time, "sleep", side_effect=sleep):
+            result, typed = m.run_command(info, "remote-control", None, "/remote-control", 0)
+        return result, typed, alert.call_count
+
+    def test_not_ready_dialog_is_closed_and_retried(self):
+        result, typed, alerts = self.run_rc({"screen": self.NOT_READY, "after_esc": "idle"})
+        self.assertTrue(result.startswith(m.RC_NOT_READY), result)
+        self.assertEqual((typed, alerts), (True, 0))
+        self.assertEqual(m.rc_outcome_kind(result, typed), "waits")  # doesn't use up the two tries
+
+    def test_already_connected_picker_is_closed(self):
+        result, _typed, alerts = self.run_rc({"screen": self.PICKER, "after_esc": "idle"}, needed=False,
+                                             bridge="session_x")  # connected must not pass for success
+        self.assertIn("already back", result)
+        self.assertEqual(alerts, 0)
+
+    def test_a_dialog_that_stays_open_raises_an_alert(self):
+        for case in ({"screen": self.NOT_READY, "after_esc": "waiting"},       # Esc didn't close it
+                     {"screen": "  Some new dialog\n", "after_esc": "idle"}):  # one we don't recognize
+            result, typed, alerts = self.run_rc(case)
+            self.assertIn("still open", result)
+            self.assertEqual((typed, alerts), (True, 1))
+            self.assertEqual(m.rc_outcome_kind(result, typed), "typed")
 
 
 class Verify(unittest.TestCase):
@@ -515,7 +616,8 @@ class VerifyRC(unittest.TestCase):
                                        separators=(",", ":")) + "\n")
                 self.assertTrue(m.verify_rc(info, None, now, offset)[0])
             with patch.object(m.cn, "registry", return_value={"bridgeSessionId": "session_y"}):
-                self.assertTrue(m.verify_rc(info, None, now, os.path.getsize(path))[0])
+                self.assertIsNone(m.verify_rc(info, None, now, os.path.getsize(path))[0])  # too soon
+                self.assertTrue(m.verify_rc(info, None, now - 5, os.path.getsize(path))[0])
 
 
 class Ghost(unittest.TestCase):
